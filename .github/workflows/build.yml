@@ -60,12 +60,24 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Clone upstream at tag
-        env:
-          TAG: ${{ needs.check.outputs.upstream_tag }}
+      # Upstream has no git tags matching Docker tags — clone main branch
+      - name: Clone upstream
         run: |
-          git clone --depth=1 --branch "${TAG}" \
-            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          git clone --depth=1 "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Verify version matches
+        env:
+          EXPECTED_TAG: ${{ needs.check.outputs.upstream_tag }}
+        run: |
+          # Read version from package.json to verify consistency
+          PKG_VERSION=$(jq -r '.version' upstream/package.json)
+          echo "package.json version: ${PKG_VERSION}"
+          echo "Expected DockerHub tag: ${EXPECTED_TAG}"
+
+          # Warn but don't fail — upstream may tag Docker independently
+          if [ "${PKG_VERSION}" != "${EXPECTED_TAG}" ]; then
+            echo "::warning::package.json version (${PKG_VERSION}) differs from DockerHub tag (${EXPECTED_TAG}). Building from main."
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
