@@ -1,0 +1,102 @@
+name: Build DMM amd64
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # Daily at 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild even if tag already exists"
+        type: boolean
+        default: false
+
+env:
+  UPSTREAM_REPO: debridmediamanager/debrid-media-manager
+  UPSTREAM_IMAGE: debridmediamanager/debrid-media-manager
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      needs_build: ${{ steps.check.outputs.needs_build }}
+    steps:
+      - name: Check latest upstream tag
+        id: check
+        env:
+          FORCE_BUILD: ${{ inputs.force }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Get latest non-'latest' tag from DockerHub
+          UPSTREAM_TAG=$(curl -s "https://hub.docker.com/v2/repositories/${UPSTREAM_IMAGE}/tags?page_size=10&ordering=last_updated" \
+            | jq -r '[.results[] | select(.name != "latest")][0].name')
+
+          # Validate tag format (semver-like: digits, dots, hyphens only)
+          if ! echo "${UPSTREAM_TAG}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Unexpected tag format: ${UPSTREAM_TAG}"
+            exit 1
+          fi
+
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream tag: ${UPSTREAM_TAG}"
+
+          # Check if this tag already exists in GHCR via gh CLI
+          EXISTING=$(gh api "/user/packages/container/dmm-amd64/versions" --paginate --jq '.[].metadata.container.tags[]' 2>/dev/null || true)
+
+          if echo "${EXISTING}" | grep -qxF "${UPSTREAM_TAG}" && [ "${FORCE_BUILD}" != "true" ]; then
+            echo "Tag ${UPSTREAM_TAG} already built. Skipping."
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New tag ${UPSTREAM_TAG} detected or force rebuild. Building."
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.needs_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Clone upstream at tag
+        env:
+          TAG: ${{ needs.check.outputs.upstream_tag }}
+        run: |
+          git clone --depth=1 --branch "${TAG}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ needs.check.outputs.upstream_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        env:
+          TAG: ${{ needs.check.outputs.upstream_tag }}
+        run: |
+          echo "## Build complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Upstream tag: \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: \`${IMAGE_NAME}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Platform: \`linux/amd64\`" >> "$GITHUB_STEP_SUMMARY"
